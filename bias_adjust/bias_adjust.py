@@ -6,22 +6,28 @@ Example usage:
 
 import argparse
 import datetime
+import json
 import logging
 import os
 import shutil
+import subprocess
 import warnings
 import sys
 
-import sys
 # import multiprocessing as mp
 from itertools import product
 from pathlib import Path
 
+# Repo root (for config.py) and this script's directory (for qdm_window_patch.py and
+# train_qm.py) must both be importable, whether this file is run directly or as a
+# subprocess of run_bias_adjust.py.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import dask
 from dask.distributed import Client, LocalCluster
 import xarray as xr
+import xclim
 from xclim import sdba
 import numcodecs
 
@@ -31,10 +37,12 @@ from config import (
     DASK_N_WORKERS, DASK_THREADS_PER_WORKER, DASK_MEMORY_LIMIT,
     DASK_MEMORY_TARGET, DASK_MEMORY_SPILL, DASK_MEMORY_PAUSE, DASK_MEMORY_TERMINATE,
     DASK_ARRAY_CHUNK_SIZE,
+    ADJUST_CHUNK_SIZE,
     SQUEEZE_TASMAX_MAX, SQUEEZE_PR_MIN, SQUEEZE_PR_MAX,
     SQUEEZE_DTR_LOWER_QUANTILE, SQUEEZE_DTR_UPPER_QUANTILE,
     SQUEEZE_HURS_MIN, SQUEEZE_HURS_MAX,
 )
+import qdm_window_patch
 from train_qm import get_var_id
 
 logging.basicConfig(
@@ -181,12 +189,13 @@ def validate_zarr_readback(zarr_path, expected_var_id):
     return True
 
 
-def add_global_attrs(adj_ds, src_ds):
+def add_global_attrs(adj_ds, src_ds, extra_attrs=None):
     """Add global attributes to a new adjusted dataset
 
     Args:
         adj_ds (xarray.Dataset): dataset of a adjusted data
         src_ds (xarray.Dataset): dataset of source data
+        extra_attrs (dict): provenance attributes to add (scalars or strings only)
 
     Returns:
         xarray.Dataset with updated global attributes
@@ -214,9 +223,43 @@ def add_global_attrs(adj_ds, src_ds):
         if attr in src_ds.attrs:
             new_attrs[attr] = src_ds.attrs[attr]
 
+    if extra_attrs:
+        new_attrs.update(extra_attrs)
+
     adj_ds.attrs = new_attrs
 
     return adj_ds
+
+
+def code_version():
+    """Return (version from code.json, `git describe` of this checkout) for provenance.
+
+    Either part is "unknown" if unavailable (e.g. not run from a git checkout).
+    """
+    repo_root = Path(__file__).resolve().parent.parent
+
+    version = "unknown"
+    try:
+        with open(repo_root / "code.json") as f:
+            version = str(json.load(f)[0]["version"])
+    except Exception:
+        pass
+
+    describe = "unknown"
+    try:
+        out = subprocess.run(
+            ["git", "-C", str(repo_root), "describe", "--tags", "--always", "--dirty"],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        if out.returncode == 0 and out.stdout.strip():
+            describe = out.stdout.strip()
+    except Exception:
+        pass
+
+    return version, describe
 
 
 def drop_non_coord_vars(ds, keep_spatial_ref=True, keep_latlon=True):
@@ -411,11 +454,19 @@ def validate_output_zarr(adj_path, var_id, min_size_mb=10):
 
 if __name__ == "__main__":
     train_path, sim_path, adj_path, tmp_path = parse_args()
+    # Everything is written to this sibling first; adj_path is replaced only after the
+    # write and the read-back validation succeed, so a failed run leaves any existing
+    # output in place.
+    tmp_adj_path = adj_path.parent / (adj_path.name + ".writing")
 
     success = False
     client = None
 
     try:
+        # Stock xclim ranks `sim` against the exact day-of-year only, not the QDM_WINDOW-day
+        # window the QDM was trained on; the patch makes adjust() rank over the training window.
+        qdm_window_patch.apply()
+
         # Create dedicated worker directory in tmp_path
         # Name it without "dask-worker" prefix to avoid nested dask-worker-space directories
         worker_base_dir = tmp_path / f"bias-adjust-{sim_path.stem}-{os.getpid()}"
@@ -475,15 +526,22 @@ if __name__ == "__main__":
         validate_input_data(sim_ds, var_id, "Input simulation data")
 
         # CRITICAL: Rechunk time dimension for adjustment
-        # xclim's QDM adjust() requires time to be in a single chunk (same as training)
-        # Use smaller spatial chunks to compensate for large time chunk
-        # Memory per chunk: ~36,500 days × 50 × 50 × 4 bytes = ~3.6GB (worst case for long scenarios)
+        # xclim's QDM adjust() requires time to be in a single chunk (same as training).
+        # Ranking over the QDM window needs ~0.4 KB per cell-timestep per task, so the
+        # spatial chunk edge (config.ADJUST_CHUNK_SIZE) sets the per-task memory.
         logging.info("Rechunking data for adjustment (time=-1 required by xclim)...")
         sim_var = sim_ds[var_id]
-        adjustment_chunks = {"time": -1, "x": 50, "y": 50}
+        adjustment_chunks = {
+            "time": -1,
+            "x": ADJUST_CHUNK_SIZE,
+            "y": ADJUST_CHUNK_SIZE,
+        }
         sim_var_rechunked = sim_var.chunk(adjustment_chunks)
-        logging.info(f"  Adjustment chunks: time=-1, x=50, y=50")
-        logging.info(f"  Memory per spatial chunk: ~3.6GB (worst case)")
+        est_task_gb = ADJUST_CHUNK_SIZE**2 * sim_var.sizes["time"] * 0.4e3 / 1e9
+        logging.info(
+            f"  Adjustment chunks: time=-1, x={ADJUST_CHUNK_SIZE}, y={ADJUST_CHUNK_SIZE}"
+        )
+        logging.info(f"  Estimated peak memory per task: ~{est_task_gb:.1f} GB")
         logging.info(f"  Rechunked shape: {sim_var_rechunked.shape}")
         logging.info(f"  Rechunked chunks: {sim_var_rechunked.chunks}")
 
@@ -505,12 +563,24 @@ if __name__ == "__main__":
         # xclim QDM returns NaN when sim=0 and hist_q_min > 0 (snow-specific failure
         # mode where warming drives cells to zero that historically had non-zero snow).
         # Fill QDM-produced NaN with the unadjusted sim value: sim=0 fills as 0 (correct),
-        # ocean/no-data NaN fills as NaN (preserved). Result: output NaN == input NaN.
-        scen = scen.fillna(sim_var_rechunked)
+        # ocean/no-data NaN fills as NaN (preserved).
+        # BUT only inside cells that have a trained QDM. Where the reference is NaN but
+        # the GCM is not, the trained `af` is all-NaN; those cells must stay NaN,
+        # otherwise the fillna writes raw, unadjusted GCM values there.
+        # Result: output NaN == (sim NaN | cell without a trained QDM).
+        untrained = train_ds["af"].isnull().all(["dayofyear", "quantiles"])
+        scen = scen.fillna(sim_var_rechunked).where(~untrained)
+        n_untrained = int(untrained.sum().compute())
+        n_untrained_sim_finite = int(
+            (untrained & sim_var.isel(time=0).notnull()).sum().compute()
+        )
+        logging.info(
+            f"Cells without a trained QDM: {n_untrained} "
+            f"({n_untrained_sim_finite} of them have finite sim values -> left NaN)"
+        )
 
         scen_ds = scen.to_dataset(name=var_id)
         scen_ds = drop_non_coord_vars(scen_ds)
-        scen_ds = add_global_attrs(scen_ds, sim_ds)
         logging.info(f"Bias adjustment completed for {var_id}")
 
         # CRITICAL: Rechunk after adjustment to avoid memory issues during squeeze operations
@@ -521,16 +591,9 @@ if __name__ == "__main__":
         scen_ds = scen_ds.chunk(squeeze_chunks)
         logging.info(f"  Rechunked to: time=365, x=100, y=100 for memory efficiency")
 
-        # Remove existing output
-        if adj_path.exists():
-            logging.info(f"Removing existing adjusted data store at {adj_path}")
-            try:
-                shutil.rmtree(adj_path)
-            except Exception as e:
-                logging.error(f"Failed to remove existing output: {e}")
-                raise
-
-        # Apply variable-specific thresholding
+        # Apply variable-specific thresholding. Limits and counts are recorded as
+        # global attrs (scalars/strings only, so derive/difference.py can compare them).
+        squeeze_attrs = {}
         if var_id == "dtr":
             logging.info("##### START SQUEEZING DTR #####")
             import numpy as np
@@ -620,6 +683,16 @@ if __name__ == "__main__":
             logging.info(f"Min DTR value: {arr_min:.2f} K")
             logging.info(f"Set values below {lower_thresh:.2f} to {lower_thresh:.2f}")
             logging.info(f"Set values above {upper_thresh:.2f} to {upper_thresh:.2f}")
+            squeeze_attrs = {
+                "squeeze_lower_limit": lower_thresh,
+                "squeeze_upper_limit": upper_thresh,
+                "squeeze_count_below": int(num_below),
+                "squeeze_count_above": int(num_above),
+                "squeeze_raw_min": arr_min,
+                "squeeze_raw_max": arr_max,
+                "squeeze_lower_quantile": float(lower_quantile),
+                "squeeze_upper_quantile": float(upper_quantile),
+            }
             logging.info("##### FINISH SQUEEZING DTR #####")
 
         max_tasmax = SQUEEZE_TASMAX_MAX
@@ -635,6 +708,12 @@ if __name__ == "__main__":
                 f"Count of values above {max_tasmax} K: {count_above_threshold}"
             )
             var_ds = var_ds.where((var_ds <= max_tasmax) | var_ds.isnull(), max_tasmax)
+            squeeze_attrs = {
+                "squeeze_lower_limit": "none",
+                "squeeze_upper_limit": float(max_tasmax),
+                "squeeze_count_below": 0,
+                "squeeze_count_above": int(count_above_threshold),
+            }
         elif var_id == "pr":
             logging.info("Squeezing pr values above and below limits")
             count_above_threshold = (var_ds > max_pr).sum().compute().item()
@@ -645,6 +724,12 @@ if __name__ == "__main__":
             logging.info(f"Count of values below {min_pr} mm/day: {count_below_zero}")
             var_ds = var_ds.where((var_ds <= max_pr) | var_ds.isnull(), max_pr)
             var_ds = var_ds.where((var_ds >= min_pr) | var_ds.isnull(), min_pr)
+            squeeze_attrs = {
+                "squeeze_lower_limit": float(min_pr),
+                "squeeze_upper_limit": float(max_pr),
+                "squeeze_count_below": int(count_below_zero),
+                "squeeze_count_above": int(count_above_threshold),
+            }
         elif var_id in ("hurs", "hursmin"):
             logging.info("Squeezing hurs/hursmin values to valid range")
             count_below_zero = (var_ds < SQUEEZE_HURS_MIN).sum().compute().item()
@@ -653,10 +738,38 @@ if __name__ == "__main__":
             logging.info(f"Count of values above {SQUEEZE_HURS_MAX} %: {count_above_max}")
             var_ds = var_ds.where((var_ds >= SQUEEZE_HURS_MIN) | var_ds.isnull(), SQUEEZE_HURS_MIN)
             var_ds = var_ds.where((var_ds <= SQUEEZE_HURS_MAX) | var_ds.isnull(), SQUEEZE_HURS_MAX)
+            squeeze_attrs = {
+                "squeeze_lower_limit": float(SQUEEZE_HURS_MIN),
+                "squeeze_upper_limit": float(SQUEEZE_HURS_MAX),
+                "squeeze_count_below": int(count_below_zero),
+                "squeeze_count_above": int(count_above_max),
+            }
         scen_ds[var_id] = var_ds
 
-        logging.info(f"Writing adjusted data to {adj_path}")
+        version, git_describe = code_version()
+        provenance = {
+            # ranking and training share the trained object's window (qdm_window_patch)
+            "qdm_rank_window_days": int(qm.group.window),
+            "qdm_train_window_days": int(qm.group.window),
+            "qdm_nquantiles": int(train_ds.sizes["quantiles"]),
+            "qdm_adjust_chunk_size": int(ADJUST_CHUNK_SIZE),
+            "n_cells_without_trained_qdm": n_untrained,
+            "nan_policy": "NaN where sim is NaN or the cell has no trained QDM (all-NaN af); "
+            "other QDM-produced NaN filled with the unadjusted sim value",
+            "xclim_version": xclim.__version__,
+            "cmip6_downscaling_version": version,
+            "cmip6_downscaling_git_describe": git_describe,
+            "trained_qdm_path": str(train_path),
+            "sim_path": str(sim_path),
+        }
+        provenance.update(squeeze_attrs)
+        scen_ds = add_global_attrs(scen_ds, sim_ds, extra_attrs=provenance)
+
+        logging.info(f"Writing adjusted data to {tmp_adj_path} (renamed to {adj_path.name} on success)")
         synchronizer = ThreadSynchronizer()
+        if tmp_adj_path.exists():
+            logging.info(f"Removing leftover temp store {tmp_adj_path}")
+            shutil.rmtree(tmp_adj_path)
 
         # Configure compression optimized for climate data
         # Use fixed output chunks that work for all scenarios
@@ -702,7 +815,7 @@ if __name__ == "__main__":
         try:
             logging.info("STRATEGY 1: Writing with persist() and safety checks...")
             scen_ds.to_zarr(
-                adj_path,
+                tmp_adj_path,
                 encoding=encoding,
                 synchronizer=synchronizer,
                 consolidated=True,
@@ -725,11 +838,11 @@ if __name__ == "__main__":
             # STRATEGY 2: Bypass safety check with safe_chunks=False
             try:
                 logging.info("STRATEGY 2: Retrying with safe_chunks=False...")
-                if adj_path.exists():
-                    shutil.rmtree(adj_path, ignore_errors=True)
+                if tmp_adj_path.exists():
+                    shutil.rmtree(tmp_adj_path, ignore_errors=True)
 
                 scen_ds.to_zarr(
-                    adj_path,
+                    tmp_adj_path,
                     encoding=encoding,
                     synchronizer=synchronizer,
                     consolidated=True,
@@ -747,8 +860,8 @@ if __name__ == "__main__":
                 try:
                     logging.info("STRATEGY 3: Computing to memory then writing...")
                     logging.info("This may take extra time and memory...")
-                    if adj_path.exists():
-                        shutil.rmtree(adj_path, ignore_errors=True)
+                    if tmp_adj_path.exists():
+                        shutil.rmtree(tmp_adj_path, ignore_errors=True)
 
                     # Compute loads the entire dataset into memory as numpy arrays
                     logging.info("Loading dataset to memory (compute)...")
@@ -761,7 +874,7 @@ if __name__ == "__main__":
                         "Writing numpy-backed dataset directly (no lazy rechunking)..."
                     )
                     scen_ds_computed.to_zarr(
-                        adj_path,
+                        tmp_adj_path,
                         encoding=encoding,
                         synchronizer=synchronizer,
                         consolidated=True,
@@ -771,8 +884,8 @@ if __name__ == "__main__":
                 except Exception as e3:
                     logging.error(f"Strategy 3 failed: {e3}")
                     logging.error("ALL WRITE STRATEGIES FAILED!")
-                    if adj_path.exists():
-                        shutil.rmtree(adj_path, ignore_errors=True)
+                    if tmp_adj_path.exists():
+                        shutil.rmtree(tmp_adj_path, ignore_errors=True)
                     raise RuntimeError(
                         f"Failed to write {adj_path} after trying all strategies. "
                         f"Strategy 1: {error_msg}, Strategy 2: {e2}, Strategy 3: {e3}"
@@ -781,17 +894,22 @@ if __name__ == "__main__":
         if not write_success:
             raise RuntimeError(f"Write did not complete successfully for {adj_path}")
 
-        logging.info(f"Initial write to {adj_path} completed successfully")
+        logging.info(f"Initial write to {tmp_adj_path} completed successfully")
 
         try:
-            validate_zarr_readback(adj_path, var_id)
+            validate_zarr_readback(tmp_adj_path, var_id)
             logging.info("✓✓✓ Adjusted data validated and confirmed readable ✓✓✓")
         except Exception as e:
             logging.error(f"✗✗✗ FATAL: Cannot read back written data: {e} ✗✗✗")
             logging.error("This data should NOT be used as input to other scripts!")
-            if adj_path.exists():
-                shutil.rmtree(adj_path, ignore_errors=True)
-            raise
+            raise  # the outer handler removes tmp_adj_path
+
+        # Only now replace any existing output with the new store
+        if adj_path.exists():
+            logging.info(f"Replacing existing adjusted data store at {adj_path}")
+            shutil.rmtree(adj_path)
+        tmp_adj_path.rename(adj_path)
+        logging.info(f"✓ Renamed {tmp_adj_path.name} to {adj_path.name}")
 
         logging.info(f"Bias adjustment pipeline completed successfully for {var_id}")
         success = True
@@ -799,10 +917,11 @@ if __name__ == "__main__":
     except Exception as e:
         logging.error(f"FATAL ERROR during processing or writing: {e}")
         logging.error(f"Bias adjustment FAILED for {sim_path.name}")
-        # Clean up any partial output
-        if adj_path.exists():
-            logging.info(f"Cleaning up failed output at {adj_path}")
-            shutil.rmtree(adj_path, ignore_errors=True)
+        # Only remove this run's partial write; any existing adj_path from a previous
+        # run is left untouched.
+        if tmp_adj_path.exists():
+            logging.info(f"Cleaning up partial output at {tmp_adj_path}")
+            shutil.rmtree(tmp_adj_path, ignore_errors=True)
         sys.exit(1)
 
     finally:

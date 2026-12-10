@@ -86,10 +86,26 @@ DASK_ARRAY_CHUNK_SIZE = "128 MiB"
 # Higher values capture more distributional detail but use more memory.
 QDM_NQUANTILES = 100
 
-# Half-width of the day-of-year window used when grouping by calendar day
-# (group="time.dayofyear"). A window of 31 means each calendar day is
+# Full width (in days) of the day-of-year window used when grouping by calendar
+# day (group="time.dayofyear"). A window of 31 means each calendar day is
 # estimated from a ±15-day band of observations across all training years.
+# Adjustment ranks the simulated data over the same window
+# (see bias_adjust/qdm_window_patch.py).
 QDM_WINDOW = 31
+
+# ---------------------------------------------------------------------------
+# QDM adjustment chunking
+# ---------------------------------------------------------------------------
+
+# Spatial chunk edge (in grid cells) of the time=-1 chunks that bias_adjust.py
+# passes to QDM adjust. Ranking over the QDM_WINDOW-day window needs roughly
+# 0.4 KB per cell-timestep per task, so peak memory per task is about
+#   ADJUST_CHUNK_SIZE² × number of days × 0.4 KB
+# e.g. ~2.8 GB for a 15×15 block of a 2015–2100 scenario (~31,000 days), and
+# ~30 GB for 50×50. Keep it well below DASK_MEMORY_LIMIT; lower it (rather
+# than editing code) if workers run out of memory. Outputs are identical for
+# any chunk size.
+ADJUST_CHUNK_SIZE = 15
 
 # ---------------------------------------------------------------------------
 # Post-adjustment squeeze bounds (physical plausibility limits)
