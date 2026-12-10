@@ -19,6 +19,12 @@ Bias adjustment uses [Quantile Delta Mapping](https://doi.org/10.1175/JCLI-D-14-
 - **Extrapolation**: `"constant"` — adjustment factors are held constant beyond the training quantile range, preventing runaway extrapolation in the tails
 - **Interpolation**: `"nearest"` quantile lookup
 
+**Ranking window.** QDM adjusts a simulated value in two steps: it ranks the value within its group to get a quantile, then applies the adjustment factor trained for that quantile. Training groups each day of year with the ±15 days around it (31 days × number of training years). Stock xclim (0.47.0 / 0.48.0), however, ranks each simulated value in `QuantileDeltaMapping.adjust` against the **same calendar day only**: `main_only=True` is hard-coded in `xclim.sdba._adjustment.qdm_adjust`, and no argument of `adjust()` changes it. `bias_adjust/bias_adjust.py` therefore applies [`bias_adjust/qdm_window_patch.py`](bias_adjust/qdm_window_patch.py) on every run, so that `sim` is ranked over the same 31-day window the adjustment factors were trained on (there is no option to turn it off). The patch replaces that one function at runtime with an otherwise identical copy; the installed xclim is not modified and the trained QDM objects are unchanged.
+
+- **Effect on outputs.** Means and medians barely change; the effect grows toward the tails of the distribution. On the full SNAP production runs, the 1-in-1000-day precipitation value rose by about 0.55 mm d⁻¹ on average, and threshold-exceedance counts changed by up to ~3 %. Outputs made with v0.1.x of this repo used exact-day ranking.
+- **Version guard.** The patch refuses to run on any xclim other than 0.47.0 or 0.48.0 (`environment.yml` pins 0.48.0), or if the ranking line it replaces has changed. Upgrading xclim, or moving to xsdba (which offers this as `rank_window=True` from 0.7.0), requires reviewing the patch.
+- **Memory.** Windowed ranking needs much more memory per Dask task than exact-day ranking (roughly 0.4 KB per cell-timestep). Per-task memory is set by the spatial chunk edge `ADJUST_CHUNK_SIZE` in `config.py`; see [Dask cluster resources](#dask-cluster-resources).
+
 ### Zero-inflated variables: jitter and frequency adaptation
 
 `pr`, `dtr`, and `snw` contain many exact-zero (or near-zero) values that would distort quantile estimation. Two preprocessing steps address this:
@@ -577,14 +583,18 @@ Example — **32 GB / 8-core laptop**: `DASK_N_WORKERS = 2`, `DASK_MEMORY_LIMIT 
 
 Example — **256 GB / 32-core workstation**: `DASK_N_WORKERS = 8`, `DASK_MEMORY_LIMIT = "28GB"` (224 GB total)
 
-> **Note:** `train_qm.py` and `bias_adjust.py` require the entire time dimension to be a single chunk (`time=-1`). This is an xclim requirement for QDM. If you reduce `DASK_MEMORY_LIMIT` significantly, also reduce the spatial chunk sizes (`x`/`y`) in the rechunking calls inside those scripts to keep individual chunks below your worker memory limit.
+> **Note:** `train_qm.py` and `bias_adjust.py` require the entire time dimension to be a single chunk (`time=-1`). This is an xclim requirement for QDM.
+>
+> - **Adjustment** (`bias_adjust.py`) is the memory-critical step. Because `sim` is ranked over the 31-day window (see [Ranking window](#algorithm-quantile-delta-mapping-qdm)), each task needs roughly `ADJUST_CHUNK_SIZE² × number of days × 0.4 KB`: about 2.8 GB for the default 15×15 block of a 2015–2100 scenario (~31,000 days), and ~30 GB for 50×50. If workers run out of memory, lower `ADJUST_CHUNK_SIZE` in `config.py`; no code changes are needed, and outputs are identical for any chunk size.
+> - **Training** (`train_qm.py`) uses fixed 30×30 spatial chunks (about 1.3 GB per task for 50 training years). Only if you reduce `DASK_MEMORY_LIMIT` far below the default do you need to lower that value in the script.
 
 ### QDM training parameters
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
 | `QDM_NQUANTILES` | `100` | Number of quantiles used to build empirical CDFs |
-| `QDM_WINDOW` | `31` | Day-of-year window half-width (31 = ±15 days around each calendar day) |
+| `QDM_WINDOW` | `31` | Full width of the day-of-year window, in days (31 = ±15 days around each calendar day). Used for training and, via `qdm_window_patch.py`, for ranking `sim` during adjustment |
+| `ADJUST_CHUNK_SIZE` | `15` | Spatial chunk edge (cells) of the `time=-1` chunks used for adjustment; sets per-task memory (see [Dask cluster resources](#dask-cluster-resources)) |
 
 ### Post-adjustment squeeze bounds
 
@@ -637,6 +647,32 @@ After a full run, your output directory will look like:
 └── final_regrid_target.nc
 ```
 
+### Output attributes
+
+Each adjusted store (`adjusted/<variable>_<model>_<scenario>_adjusted.zarr`) carries these global attributes in addition to `history`, `contact`, `Conventions`, `creation_date`, `parent_attributes` and the CMIP6 identifiers copied from the input. All values are scalars or strings.
+
+| Attribute | Meaning |
+|-----------|---------|
+| `qdm_rank_window_days`, `qdm_train_window_days` | Day-of-year window (days) used to rank `sim` and to train the QDM. Always equal (31 by default) |
+| `qdm_nquantiles` | Number of quantiles of the trained QDM |
+| `qdm_adjust_chunk_size` | `ADJUST_CHUNK_SIZE` used for this run (does not affect values) |
+| `xclim_version` | xclim version used |
+| `cmip6_downscaling_version`, `cmip6_downscaling_git_describe` | Version from `code.json` and `git describe --tags --always --dirty` of the code (`"unknown"` if not run from a git checkout) |
+| `trained_qdm_path`, `sim_path` | Input stores |
+| `n_cells_without_trained_qdm` | Grid cells whose trained adjustment factors are all NaN (see NaN policy below) |
+| `nan_policy` | Short statement of the NaN policy below |
+| `squeeze_lower_limit`, `squeeze_upper_limit` | Clip limits applied after adjustment (a number, or `"none"`) |
+| `squeeze_count_below`, `squeeze_count_above` | Number of values that were clipped at each limit |
+| `squeeze_raw_min`, `squeeze_raw_max`, `squeeze_lower_quantile`, `squeeze_upper_quantile` | `dtr` only: range of the unclipped values and the quantiles used to set the limits |
+
+Variables without a squeeze (`snw`, `sfcWind`) have no `squeeze_*` attributes.
+
+Derived `tasmin` keeps the attributes that adjusted `tasmax` and `dtr` share (except the per-store `squeeze_*`, `creation_date`, `history` and input paths) and adds `derived_as` (`"tasmax - dtr"`), `minuend_store`, `subtrahend_store`, a new `creation_date`, and its own `squeeze_lower_limit` / `squeeze_count_below` for the 203.15 K floor.
+
+**NaN policy.** An output value is NaN where the input `sim` value is NaN, or where the grid cell has no trained QDM (all its adjustment factors are NaN, which happens where the WRF-downscaled ERA5 reference is NaN but the GCM is not). Other NaN that QDM produces (e.g. `snw` when `sim = 0` falls below the lowest trained quantile) are filled with the unadjusted `sim` value. Before v0.2.0, cells without a trained QDM were filled with raw, unadjusted GCM values.
+
+A failed `bias_adjust.py` run does not delete an existing output: the new store is written to `<output>.zarr.writing` and replaces the existing store only after the write and a read-back check succeed.
+
 ### Converting output Zarr to NetCDF
 
 ```python
@@ -679,7 +715,7 @@ See [test/README.md](test/README.md) for a complete walkthrough using the bundle
 
 The test domain is the **Seward Peninsula, Alaska** — a small 4×8 cell CMIP6 clip (~63–68°N, 168–159°W) paired with a 62×70 cell WRF-downscaled ERA5 clip at 12 km resolution. It exercises the full pipeline with one model (MIROC6), two scenarios (historical 2000–2009, ssp370 2045–2054), and four variables (`pr`, `snw`, `tasmax`, `tasmin`). The DTR derivation path is fully exercised.
 
-Download the test data archive from `[https://github.com/ua-snap/cmip6-downscaling/releases/download/v0.1.1/data_seward_peninsula_test.zip]` and unzip it into `test/data/` before running.
+Download the test data archive from <https://github.com/ua-snap/cmip6-downscaling/releases/latest/download/data_seward_peninsula_test.zip> and unzip it into `test/data/` before running.
 
 ```bash
 bash test/run_pipeline.sh /path/to/work_dir 12
@@ -719,6 +755,10 @@ Three-step regridding minimizes interpolation error when native CMIP6 grids are 
 3. **Final** — WRF-downscaled ERA5 target resolution (~4km or ~12km)
 
 Land/sea masking is applied at every regridding stage using model-specific `sftlf` files regridded to each intermediate grid resolution.
+
+### Third-party code
+
+This repository is released under CC0 1.0 (see [LICENSE](LICENSE)), except for the `qdm_adjust` function in [`bias_adjust/qdm_window_patch.py`](bias_adjust/qdm_window_patch.py), which is copied (with a one-line change) from [xclim](https://github.com/Ouranosinc/xclim), Copyright 2018-2023 Ouranos Inc. and contributors, and is licensed under the Apache License 2.0 ([LICENSES/xclim-Apache-2.0.txt](LICENSES/xclim-Apache-2.0.txt)).
 
 ### Contact
 For more information, contact uaf-snap-data-tools@alaska.edu.

@@ -144,7 +144,7 @@ work_dir/
 After a successful pipeline run, assess the bias-adjusted outputs with:
 
 ```bash
-python test/qc_adjusted_outputs.py /path/to/work_dir
+python test/qc/qc_adjusted_outputs.py /path/to/work_dir
 ```
 
 This produces one PNG per variable in `{work_dir}/qc/` (e.g. `qc/pr.png`, `qc/snw.png`) and a printed pass/fail summary covering:
