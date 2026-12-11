@@ -5,7 +5,7 @@ QC script for bias-adjusted pipeline outputs.
 Produces one PNG per variable saved to {work_dir}/qc/.
 
 Usage:
-    python test/qc_adjusted_outputs.py /path/to/work_dir [--model MODEL]
+    python test/qc/qc_adjusted_outputs.py /path/to/work_dir [--model MODEL]
 
 Outputs:
     {work_dir}/qc/{var}.png   per-variable QC figure
